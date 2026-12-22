@@ -178,6 +178,70 @@ fi
 
 fi  # end Rule 1
 
+# --- Checked exemptions (2026-12-22) ------------------------------------------
+# Two destructive commands are only destructive when there is something to lose, and
+# the hook can look. Each helper prints nothing and returns 0 when it PROVED there is
+# nothing to lose; any doubt (a $VAR, a quote, a path it cannot read) returns 1, so the
+# rule still asks. Proving safe does not ALLOW the command: the hook stays silent and
+# the normal permission mode (auto mode) decides, exactly as for any other command.
+
+gg_dir() { # the directory git runs in: a literal `git -C <dir>`, else the session cwd
+  local d
+  d=$(printf '%s' "$cmd" | grep -Eo 'git[[:space:]]+-C[[:space:]]+[^[:space:]&;|]+' | head -1 | awk '{print $3}')
+  [ -n "$d" ] || d=$(printf '%s' "$input" | jq -r '.cwd // empty')
+  [ -n "$d" ] || d="$PWD"
+  printf '%s' "$d"
+}
+
+# A check that cannot run git where the command runs proves nothing, so it fails the
+# check and the rule asks. Without this, "not a repository" read as "no such branch"
+# or "path already gone" and the hook went silent (git-guard.test.sh, cwd /tmp).
+gg_repo() { git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
+
+gg_literal() { case "$1" in *'$'*|*'`'*|*"'"*|*'"'*|*\\*|*'*'*|*'?'*|*'~'*) return 1 ;; esac; return 0; }
+
+worktree_removals_are_clean() {
+  local dir segs seg w p n=0
+  dir=$(gg_dir)
+  gg_repo "$dir" || return 1
+  segs=$(printf '%s' "$cmd" | grep -Eo 'worktree[[:space:]]+remove[^&;|]*') || return 1
+  while IFS= read -r seg; do
+    p=""
+    for w in $seg; do
+      case "$w" in worktree|remove|-f|--force) ;; -*) return 1 ;; *) [ -z "$p" ] || return 1; p="$w" ;; esac
+    done
+    [ -n "$p" ] && gg_literal "$p" || return 1
+    case "$p" in /*) ;; *) p="$dir/$p" ;; esac
+    n=$((n+1))
+    [ -e "$p" ] || continue                       # already gone: nothing left to lose
+    git -C "$p" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+    [ -z "$(git -C "$p" status --porcelain --untracked-files=all 2>/dev/null)" ] || return 1
+    git -C "$p" status --porcelain >/dev/null 2>&1 || return 1
+  done <<EOF2
+$segs
+EOF2
+  [ "$n" -gt 0 ]
+}
+
+branch_deletes_are_pushed() {
+  local dir segs seg w tip n=0
+  dir=$(gg_dir)
+  gg_repo "$dir" || return 1
+  segs=$(printf '%s' "$cmd" | grep -Eo 'branch[[:space:]][^&;|]*') || return 1
+  while IFS= read -r seg; do
+    for w in $seg; do
+      case "$w" in branch|-D|-d|--delete|--force|-f) continue ;; -*) return 1 ;; esac
+      gg_literal "$w" || return 1
+      n=$((n+1))
+      tip=$(git -C "$dir" rev-parse --verify -q "refs/heads/$w^{commit}" 2>/dev/null) || continue  # no such branch
+      [ -n "$(git -C "$dir" for-each-ref --contains "$tip" refs/remotes 2>/dev/null)" ] || return 1
+    done
+  done <<EOF2
+$segs
+EOF2
+  [ "$n" -gt 0 ]
+}
+
 # --- Rule 2: destructive git -------------------------------------------------
 # [^&;|]* keeps each pattern inside a single command segment, so `git log && echo --hard`
 # does not trip the reset rule.
@@ -194,8 +258,10 @@ m 'git[^&;|]*[[:space:]]push[^&;|]*[[:space:]](--force|--force-with-lease|-[a-zA
 m 'git[^&;|]*[[:space:]]filter-(branch|repo)([[:space:]]|$)' \
   && decide ask "History rewrite across the whole repository. Every commit SHA downstream changes."
 
-m 'git[^&;|]*[[:space:]]branch[^&;|]*[[:space:]](-[a-zA-Z]*D([[:space:]]|$)|--delete[^&;|]*--force)' \
-  && decide ask "\`git branch -D\` force-deletes a branch even when it is unmerged, dropping commits that exist nowhere else."
+if m 'git[^&;|]*[[:space:]]branch[^&;|]*[[:space:]](-[a-zA-Z]*D([[:space:]]|$)|--delete[^&;|]*--force)'; then
+  branch_deletes_are_pushed \
+    || decide ask "\`git branch -D\` force-deletes a branch even when it is unmerged, dropping commits that exist nowhere else. (Not asked when every named branch's tip is already on a remote ref, so a copy survives.)"
+fi
 
 m 'git[^&;|]*[[:space:]]stash[^&;|]*[[:space:]](drop|clear)([[:space:]]|$)' \
   && decide ask "Dropping or clearing stashes discards stashed work."
@@ -206,7 +272,9 @@ m 'git[^&;|]*[[:space:]]reflog[^&;|]*[[:space:]]expire' \
 m 'git[^&;|]*[[:space:]]update-ref[^&;|]*[[:space:]](-d|--delete)([[:space:]]|$)' \
   && decide ask "Deleting a ref directly can orphan commits."
 
-m 'git[^&;|]*[[:space:]]worktree[^&;|]*[[:space:]]remove[^&;|]*[[:space:]](--force|-f)([[:space:]]|$)' \
-  && decide ask "\`git worktree remove --force\` discards uncommitted changes in that worktree."
+if m 'git[^&;|]*[[:space:]]worktree[^&;|]*[[:space:]]remove[^&;|]*[[:space:]](--force|-f)([[:space:]]|$)'; then
+  worktree_removals_are_clean \
+    || decide ask "\`git worktree remove --force\` discards uncommitted changes in that worktree. (Not asked when the worktree has no uncommitted or untracked changes. Ignored files, such as build output and review-log ledgers, are not checked.)"
+fi
 
 exit 0
