@@ -176,5 +176,47 @@ t none /tmp             'git log --oneline && echo --hard'  'no bleed across seg
 t none /tmp             'git rebase origin/main'            'plain rebase is deliberately not covered'
 
 echo
+echo "-- Rule 2 checked exemptions: silent only when nothing can be lost --"
+# A throwaway repository with a remote: clean, untracked and modified worktrees, and
+# a pushed and an unpushed branch. "none" means the guard stayed silent and the
+# permission mode decides; it never means the guard allowed the command.
+FX="$(mktemp -d)"
+(
+  set -e
+  cd "$FX"
+  git init -q --bare remote.git
+  git init -q -b main repo
+  cd repo
+  git config user.email t@example.invalid; git config user.name t
+  echo a > f; git add f; git commit -qm a
+  git remote add origin "$FX/remote.git"; git push -q origin main
+  git branch pushed; git push -q origin pushed
+  git checkout -q -b unpushed; echo b > g; git add g; git commit -qm b; git checkout -q main
+  git worktree add -q "$FX/wt-clean" -b wt-clean
+  git worktree add -q "$FX/wt-untracked" -b wt-untracked; echo x > "$FX/wt-untracked/new.txt"
+  git worktree add -q "$FX/wt-modified" -b wt-modified; echo z >> "$FX/wt-modified/f"
+) >/dev/null 2>&1 || { echo "fixture setup failed" >&2; exit 1; }
+R="$FX/repo"
+t none "$R"  "git worktree remove --force $FX/wt-clean"     'worktree remove --force, clean'
+t none "$R"  'git worktree remove --force ../wt-clean'      'worktree remove --force, clean, relative'
+t none "$R"  "git -C $R worktree remove -f $FX/wt-clean"    'worktree remove -f, clean, with -C'
+t none "$R"  "git worktree remove --force $FX/wt-gone"      'worktree remove --force, path already gone'
+t ask  "$R"  "git worktree remove --force $FX/wt-untracked" 'worktree remove --force, untracked file'
+t ask  "$R"  "git worktree remove --force $FX/wt-modified"  'worktree remove --force, modified file'
+t ask  "$R"  'git worktree remove --force "$W"'             'worktree remove --force, path in a variable'
+t ask  "$R"  "git worktree remove --force $FX/wt-clean; git worktree remove --force $FX/wt-untracked" \
+                                                            'worktree remove --force, clean then dirty'
+t none "$R"  'git branch -D pushed'                         'branch -D, tip on a remote ref'
+t none "$R"  "git -C $R branch -D pushed"                   'branch -D, pushed, with -C'
+t none "$R"  'git branch -D no-such-branch'                 'branch -D, no such branch'
+t ask  "$R"  'git branch -D unpushed'                       'branch -D, unpushed'
+t ask  "$R"  'git branch -D pushed unpushed'                'branch -D, pushed and unpushed'
+t ask  "$R"  'git branch --delete --force unpushed'         'branch --delete --force, unpushed'
+t ask  "$R"  'git branch -D "$B"'                           'branch -D, name in a variable'
+[ -d "$FX/wt-clean" ] && pass=$((pass + 1)) && printf '  PASS  %-8s %s\n' '[kept]' 'the guard only inspects; the clean worktree still exists' \
+  || { fail=$((fail + 1)); printf '  FAIL  the guard removed or altered a worktree it inspected\n'; }
+rm -rf "$FX"
+
+echo
 printf '\n  %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
 [ "$fail" -eq 0 ]

@@ -193,11 +193,17 @@ gg_dir() { # the directory git runs in: a literal `git -C <dir>`, else the sessi
   printf '%s' "$d"
 }
 
+# A check that cannot run git where the command runs proves nothing, so it fails the
+# check and the rule asks. Without this, "not a repository" read as "no such branch"
+# or "path already gone" and the hook went silent (git-guard.test.sh, cwd /tmp).
+gg_repo() { git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
+
 gg_literal() { case "$1" in *'$'*|*'`'*|*"'"*|*'"'*|*\\*|*'*'*|*'?'*|*'~'*) return 1 ;; esac; return 0; }
 
 worktree_removals_are_clean() {
   local dir segs seg w p n=0
   dir=$(gg_dir)
+  gg_repo "$dir" || return 1
   segs=$(printf '%s' "$cmd" | grep -Eo 'worktree[[:space:]]+remove[^&;|]*') || return 1
   while IFS= read -r seg; do
     p=""
@@ -220,6 +226,7 @@ EOF2
 branch_deletes_are_pushed() {
   local dir segs seg w tip n=0
   dir=$(gg_dir)
+  gg_repo "$dir" || return 1
   segs=$(printf '%s' "$cmd" | grep -Eo 'branch[[:space:]][^&;|]*') || return 1
   while IFS= read -r seg; do
     for w in $seg; do
